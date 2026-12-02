@@ -1,132 +1,95 @@
 #!/usr/bin/env python3
-"""Create (or remove) a git worktree that holds ONLY one domain's files (sparse checkout, non-cone).
+"""Create a git worktree that holds ONLY one domain's code (sparse checkout, non-cone).
 
-  make_domain_workspace.py --repo <repo> --domains <domains.json> --id <id> --out <dir> [--ref HEAD] [--force]
-  make_domain_workspace.py --repo <repo> --domains <domains.json> --id <id> --out <dir> --remove
+Usage: make_domain_workspace.py --repo <repo> --domains <domains.json> --id <domain-id> --out <dir> [--ref HEAD] [--force]
 
-Uses sparse/<id>.txt and scope/<id>.txt next to domains.json (written by make_prompts.py), and copies the scope
-file to <dir>/ATXDocumentation/domain-scope/<id>.txt, where the prompt points. Refuses when branch domain-<id>
-or a non-empty <dir> already exists, unless --force (which resets that branch: commits only on it are lost).
-Checks the files on disk against domains.json and exits 1 if any file of another domain is present.
---remove runs `git worktree remove` and a safe `git branch -d` (never forced).
-Needs git >= 2.36 (sparse-checkout set --no-cone --stdin, per-worktree sparse config).
+For the user, AFTER the monolith-domain-split transformation has finished. The transformation itself never
+runs this script: it creates a new git branch domain-<id> and a worktree outside the repo (both recorded in
+the repository's .git). It refuses if the branch or the target directory already exists; --force resets the
+branch and replaces a worktree previously created at --out. Remove a worktree with `git worktree remove <dir>`.
+Uses sparse/<id>.txt (written by make_prompts.py) next to domains.json. If --repo is a subdirectory of a larger
+git repository, the patterns are prefixed with that subdirectory and the domain's files sit below it in <dir>.
+Run the per-domain analysis with -p <dir>; its ATXDocumentation stays inside that worktree.
+
+Exit codes: 0 OK, 2 bad arguments, 3 Windows, 4 Python < 3.8, 5 unsafe domain id,
+6 git older than 2.35 (needed for sparse-checkout --no-cone), 7 branch or target directory already exists.
 """
-import os
-import sys
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from check_platform import require_supported_os, require_safe_ids  # noqa: E402
+require_supported_os()  # not on Windows: exit 3 with a clear message there
+import argparse, json, os, re, subprocess, sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import common as C  # noqa: E402
-import argparse  # noqa: E402
-import json  # noqa: E402
-import re  # noqa: E402
-import shutil  # noqa: E402
-import subprocess  # noqa: E402
+MIN_GIT = (2, 35)
 
-MIN_GIT = (2, 36)
 ap = argparse.ArgumentParser()
-ap.add_argument('--repo', required=True)
-ap.add_argument('--domains', required=True)
-ap.add_argument('--id', required=True)
-ap.add_argument('--out', required=True)
-ap.add_argument('--ref', default='HEAD')
-ap.add_argument('--force', action='store_true')
-ap.add_argument('--remove', action='store_true')
+ap.add_argument('--repo', required=True); ap.add_argument('--domains', required=True)
+ap.add_argument('--id', required=True); ap.add_argument('--out', required=True); ap.add_argument('--ref', default='HEAD')
+ap.add_argument('--force', action='store_true', help='reset an existing domain-<id> branch and replace a worktree at --out')
 a = ap.parse_args()
-repo = os.path.abspath(a.repo)
-out = os.path.abspath(a.out)
-branch = 'domain-' + a.id
+
+with open(a.domains) as fh:
+    ids = [d['id'] for d in json.load(fh)['domains']]
+require_safe_ids([a.id])  # the id becomes a branch name and a file name
+if a.id not in ids:
+    sys.exit(f'unknown domain id {a.id}')
+pat = os.path.join(os.path.dirname(os.path.abspath(a.domains)), 'sparse', f'{a.id}.txt')
+if not os.path.exists(pat):
+    sys.exit(f'missing {pat}; run make_prompts.py first')
+with open(pat) as fh:
+    lines = [l for l in fh.read().splitlines() if l.strip()]
 
 
 def git(*args, **kw):
-    return subprocess.run(['git'] + list(args), check=kw.pop('check', True), **kw)
+    return subprocess.run(['git', *args], capture_output=True, text=True, **kw)
 
 
-ver = subprocess.run(['git', '--version'], capture_output=True, text=True).stdout
+ver = git('--version').stdout
 m = re.search(r'(\d+)\.(\d+)', ver)
 if not m or (int(m.group(1)), int(m.group(2))) < MIN_GIT:
-    sys.exit('ERROR: git %d.%d or later is needed (found: %s)' % (MIN_GIT[0], MIN_GIT[1], ver.strip() or 'none'))
-if not C.is_git(repo):
-    sys.exit('ERROR: %s is not a git checkout; without git there is no worktree isolation (see DOMAINS.md)' % repo)
-dj, err = C.load_domains(a.domains)
-if err:
-    sys.exit('ERROR: ' + err)
-doms = dj['domains']
-if a.id not in [d['id'] for d in doms]:
-    sys.exit('ERROR: unknown domain id %s' % a.id)
+    print(f"ERROR: git {'.'.join(map(str, MIN_GIT))} or later is needed for 'git sparse-checkout set --no-cone'; "
+          f"found {ver.strip() or 'no git'}. Nothing was created. Upgrade git and run this script again.")
+    sys.exit(6)
 
-if a.remove:
-    # delete only what this script copied in (the scope file); anything else untracked makes git refuse
-    for base_dir in sorted({out} | {os.path.join(out, x) for x in [subprocess.run(
-            ['git', '-C', repo, 'rev-parse', '--show-prefix'], capture_output=True, text=True).stdout.strip()] if x}):
-        sf = os.path.join(base_dir, C.OUTPUT_ROOT, 'domain-scope', a.id + '.txt')
-        if os.path.isfile(sf):
-            os.remove(sf)
-            for d in (os.path.dirname(sf), os.path.dirname(os.path.dirname(sf))):
-                try:
-                    os.rmdir(d)
-                except OSError:
-                    break
-    r = git('-C', repo, 'worktree', 'remove', out, check=False)
-    if r.returncode:
-        sys.exit('ERROR: git worktree remove failed (uncommitted changes in %s?); nothing deleted' % out)
-    r = git('-C', repo, 'branch', '-d', branch, check=False, capture_output=True, text=True)
-    print(json.dumps({'removed_worktree': out, 'branch_deleted': r.returncode == 0,
-                      'note': '' if r.returncode == 0 else 'branch %s kept (not merged): %s' % (branch, r.stderr.strip())},
-                     indent=1))
-    sys.exit(0)
+repo = os.path.realpath(a.repo)
+out = os.path.abspath(a.out)
+real_out = os.path.realpath(out)
+if real_out == repo or real_out.startswith(repo + os.sep):
+    sys.exit(f'--out {a.out} is inside the repository; choose a directory outside {repo}')
 
-base = os.path.dirname(os.path.abspath(a.domains))
-pat = os.path.join(base, 'sparse', a.id + '.txt')
-scope = os.path.join(base, 'scope', a.id + '.txt')
-if not os.path.exists(pat):
-    sys.exit('ERROR: missing %s; run make_prompts.py first' % pat)
-exists = git('-C', repo, 'show-ref', '--verify', '--quiet', 'refs/heads/' + branch, check=False).returncode == 0
-if (exists or (os.path.isdir(out) and os.listdir(out))) and not a.force:
-    sys.exit('ERROR: branch %s or folder %s already exists. Remove it first (--remove), or pass --force to reset the '
-             'branch (commits only on it are lost).' % (branch, out))
-prefix = subprocess.run(['git', '-C', repo, 'rev-parse', '--show-prefix'], capture_output=True,
-                        text=True).stdout.strip()
-with open(pat) as fh:
-    lines = fh.read()
-if prefix:  # the repository is a sub-folder of a git checkout: patterns are relative to the checkout root
-    lines = ''.join(('!/' + prefix + ln[2:]) if ln.startswith('!/') else (('/' + prefix + ln[1:]) if ln.startswith('/')
-                                                                         else ln) for ln in lines.splitlines(True))
-analyse = os.path.join(out, prefix) if prefix else out
-cmd = ['-C', repo, 'worktree', 'add', '--no-checkout'] + (['-f', '-B'] if a.force else ['-b']) + [branch, out, a.ref]
-git(*cmd)
-git('-C', out, 'sparse-checkout', 'set', '--no-cone', '--stdin', input=lines, text=True)
-git('-C', out, 'checkout')
-if os.path.exists(scope):
-    dst = os.path.join(analyse, C.OUTPUT_ROOT, 'domain-scope')
-    os.makedirs(dst, exist_ok=True)
-    shutil.copyfile(scope, os.path.join(dst, a.id + '.txt'))
+branch = f'domain-{a.id}'
+branch_exists = git('rev-parse', '--verify', '--quiet', f'refs/heads/{branch}', cwd=repo).returncode == 0
+worktrees = [l[len('worktree '):] for l in git('worktree', 'list', '--porcelain', cwd=repo).stdout.splitlines()
+             if l.startswith('worktree ')]
+out_is_worktree = any(os.path.realpath(w) == real_out for w in worktrees)
+if not a.force and (branch_exists or os.path.lexists(out)):
+    found, fix = [], []
+    if os.path.lexists(out):
+        found.append(f'directory {out}')
+        fix.append(f'git worktree remove {out}' if out_is_worktree else f'choose another --out than {out}')
+    if branch_exists:
+        found.append(f'branch {branch}')
+        fix.append(f'git branch -D {branch}')
+    print(f"ERROR: {' and '.join(found)} already {'exist' if len(found) > 1 else 'exists'}; nothing was changed. "
+          f"Remove it ({'; '.join(fix)}) or pass --force to reset the branch and replace that worktree.")
+    sys.exit(7)
+if a.force and os.path.lexists(out):
+    if not out_is_worktree:
+        print(f'ERROR: {out} exists and is not a worktree of {repo}; refusing to replace it, even with --force.')
+        sys.exit(7)
+    git('worktree', 'remove', '--force', out, cwd=repo, check=True)
 
-# verify: every file on disk is this domain's (or a root build file); every file of this domain is on disk
-ls = git('-C', out, 'ls-files', '-t', '-z', capture_output=True).stdout.decode('utf-8', 'replace').split('\0')
-own = C.Owners(doms)
-incl = [C.norm_rel(p)[0] for d in doms if d['id'] == a.id for p in d['paths'] if C.norm_rel(p)[0]]
-on_disk = unexpected = missing = total = 0
-bad = []
-for ent in ls:
-    if len(ent) < 3:
-        continue
-    tag, p = ent[0], ent[2:]
-    if prefix:
-        if not p.startswith(prefix):
-            continue
-        p = p[len(prefix):]
-    total += 1
-    mine = own.of_file(p) == a.id
-    is_root = C.context_file(p, incl)
-    if tag == 'H':
-        on_disk += 1
-        if not mine and not is_root:
-            unexpected += 1
-            if len(bad) < 5:
-                bad.append(p)
-    elif mine and '/' in p:
-        missing += 1
-print(json.dumps({'worktree': out, 'analyse_path': analyse, 'branch': branch, 'files_on_disk': on_disk, 'files_in_repo': total,
-                  'unexpected_files': unexpected, 'examples': bad, 'domain_files_missing': missing}, indent=1))
-if unexpected or missing:
-    sys.exit('ERROR: the sparse worktree does not match domains.json (see counts above)')
+# F21: sparse patterns are anchored at the worktree root; prefix them when --repo is a subdirectory.
+prefix = git('rev-parse', '--show-prefix', cwd=repo, check=True).stdout.strip()
+if prefix:
+    esc_prefix = re.sub(r'([\\\[\]?*!#])', r'\\\1', prefix)
+    lines = [('!' if l.startswith('!') else '') + '/' + esc_prefix + l.lstrip('!').lstrip('/') for l in lines]
+
+subprocess.run(['git', 'worktree', 'add', '--no-checkout', '-B' if a.force else '-b', branch, out, a.ref],
+               cwd=repo, check=True)
+subprocess.run(['git', 'sparse-checkout', 'set', '--no-cone', '--stdin'], cwd=out, input='\n'.join(lines) + '\n',
+               text=True, check=True)
+subprocess.run(['git', 'checkout'], cwd=out, check=True)
+files = git('ls-files', '-t', cwd=out, check=True).stdout.splitlines()
+print(json.dumps({'worktree': out, 'branch': branch, 'subdir': prefix or None,
+                  'files_on_disk': sum(f.startswith('H ') for f in files), 'files_in_repo': len(files)}, indent=1))

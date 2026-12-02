@@ -1,92 +1,123 @@
 #!/usr/bin/env python3
-"""Fill depends_on, dependency_counts and cohesion in domains.json from real import counts (deterministic).
+"""Fill depends_on in domains.json from inventory.json dir_edges (deterministic; no guessing).
 
-A depends on B when non-test files in A import code in B with weight >= --min-count AND that is >= --min-share
-of A's outgoing cross-domain imports. cohesion = internal / (internal + outgoing) import weight of non-test code
-(same-folder imports count as internal). Also writes dependency_cycles, cycle_evidence (top folder pairs behind
-each edge of a cycle), boundary_leaks (platform -> business imports), graph_quality (share of imports resolved per
-language, from the inventory) and deps_fingerprint (validate_domains.py flags depends_on as stale when paths
-change afterwards). Exclusions are honoured. The file is written atomically.
+A depends on B when files in A import code in B at least --min-count times AND that is at least
+--min-share of A's outgoing cross-domain imports. Per domain it writes depends_on, dependency_counts and
+cohesion (imports_internal / imports_total: share of the domain's resolved imports, same-directory ones
+included, that stay inside it; null when it has no resolved imports). Top level it writes
+dependency_cycles (strongly connected components of depends_on, ignoring edges whose source domain is
+platform, tooling or generated; those edges stay in depends_on and dependency_counts) and
+boundary_violations (every platform -> business import edge, with its count, before thresholds).
+Edges with either end in a test, fixture or mock directory are ignored.
+Paths are mapped to domains exactly as validate_domains.py does (deepest owned path, honouring exclude_paths).
 
-Usage: derive_deps.py --inventory inventory.json --domains domains.json [--min-count 5] [--min-share 0.02]
+Usage: derive_deps.py --inventory inventory.json --domains domains.json [--min-count 10] [--min-share 0.10]
+Both files must be inside ATXDocumentation/domain-split/. Rewrites --domains in place (atomically).
 """
-import os
-import sys
-
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import common as C  # noqa: E402
-import argparse  # noqa: E402
-import collections  # noqa: E402
-import json  # noqa: E402
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from check_platform import require_supported_os, require_domain_split_path, require_safe_ids  # noqa: E402
+require_supported_os()  # not on Windows: exit 3 with a clear message there
+import argparse, collections, json, os, re
 
 ap = argparse.ArgumentParser()
-ap.add_argument('--inventory', required=True)
-ap.add_argument('--domains', required=True)
-ap.add_argument('--min-count', type=float, default=5)
-ap.add_argument('--min-share', type=float, default=0.02)
+ap.add_argument('--inventory', required=True); ap.add_argument('--domains', required=True)
+ap.add_argument('--min-count', type=int, default=10); ap.add_argument('--min-share', type=float, default=0.10)
 a = ap.parse_args()
-inv = C.read_json(a.inventory)
-dj, err = C.load_domains(a.domains)
-if err:
-    sys.exit('ERROR: ' + err)
+require_domain_split_path(a.domains)  # write scope: this script rewrites domains.json in place
+with open(a.inventory) as fh:
+    inv = json.load(fh)
+with open(a.domains) as fh:
+    dj = json.load(fh)
 doms = dj['domains']
-edges = C.read_json(C.sibling(a.inventory, inv.get('dir_edges_file', 'dir-edges.json.gz')))['edges']
-own = C.Owners(doms)
-kind = {d['id']: d.get('kind') for d in doms}
+require_safe_ids([d.get('id') for d in doms])
+norm = lambda p: os.path.normpath(p).strip('/')
+owner = {norm(p): d['id'] for d in doms for p in d.get('paths', []) if norm(p) not in ('', '.')}
+excluded = collections.defaultdict(set)
+for d in doms:
+    for e in d.get('exclude_paths', []):
+        excluded[norm(e)].add(d['id'])
+root_owner = next((d['id'] for d in doms if d.get('root_files')), None)
+TEST = re.compile(r'(^|/)(test|tests|spec|specs|__tests__|__mocks__|e2e|testing|testsuite|fixtures|cypress|playwright'
+                  r'|test_[^/]*|[^/]*_test|[^/]*_spec)(/|$)')
+NO_CYCLE_SOURCE = {'platform', 'tooling', 'generated'}  # outgoing edges of these kinds are not used for cycles
+if inv.get('dir_edges_total', 0) > len(inv.get('dir_edges', [])):
+    print(f"WARN inventory.json holds the top {len(inv['dir_edges'])} of {inv['dir_edges_total']} dir_edges; "
+          "the smallest edges were dropped")
+
+
+def own(path):
+    if path in ('', '.'):
+        return root_owner
+    parts = path.split('/'); excl_by = set()
+    for i in range(len(parts), 0, -1):
+        q = '/'.join(parts[:i])
+        if q in owner:
+            return None if owner[q] in excl_by else owner[q]
+        excl_by |= excluded.get(q, set())
+    return None
+
 
 cnt = collections.defaultdict(collections.Counter)
-pairs = collections.defaultdict(collections.Counter)
-internal, unowned_to, test_w = collections.Counter(), collections.Counter(), 0.0
-for f, t, w in edges:
-    if C.TEST_RE.search(f):
-        test_w += w
+internal = collections.Counter(); total = collections.Counter()  # resolved imports per source domain
+for e in inv.get('dir_edges', []):
+    if TEST.search(e['from']) or TEST.search(e['to']):
         continue
-    s, d = own.of_dir(f), own.of_dir(t)
+    s, t = own(e['from']), own(e['to'])
     if not s:
         continue
-    if not d:
-        unowned_to[s] += w
-    elif s == d:
-        internal[s] += w
-    else:
-        cnt[s][d] += w
-        pairs[(s, d)][(f or '.', t or '.')] += w
+    total[s] += e['count']
+    if s == t:
+        internal[s] += e['count']
+    elif t:
+        cnt[s][t] += e['count']
+for dname, c in sorted(inv.get('self_edges', {}).items()):  # same-directory imports are internal by definition
+    s = None if TEST.search(dname) else own(dname)
+    if s:
+        internal[s] += c; total[s] += c
+if 'self_edges' not in inv:
+    print('WARN inventory.json has no self_edges (old inventory.py); cohesion ignores same-directory imports')
+kind = {d['id']: d.get('kind') for d in doms}
 for d in doms:
-    i = d['id']
-    out = cnt[i]
-    tot = sum(out.values())
+    out = cnt[d['id']]; tot = sum(out.values())
     keep = {t: c for t, c in out.items() if c >= a.min_count and tot and c / tot >= a.min_share}
     d['depends_on'] = sorted(keep, key=lambda t: (-keep[t], t))
-    d['dependency_counts'] = {t: round(keep[t], 1) for t in d['depends_on']}
-    d['internal_imports'] = round(internal[i], 1)
-    d['outgoing_imports'] = round(tot, 1)
-    d['cohesion'] = round(internal[i] / (internal[i] + tot), 3) if internal[i] + tot else None
+    d['dependency_counts'] = {t: keep[t] for t in d['depends_on']}
+    d['imports_internal'] = internal[d['id']]; d['imports_total'] = total[d['id']]
+    d['cohesion'] = round(internal[d['id']] / total[d['id']], 3) if total[d['id']] else None
+violations = sorted(({'from': s, 'to': t, 'count': c} for s in cnt if kind.get(s) == 'platform'
+                     for t, c in cnt[s].items() if kind.get(t) == 'business'),
+                    key=lambda v: (-v['count'], v['from'], v['to']))
 
-graph = {d['id']: d['depends_on'] for d in doms}
-cycles = C.sccs(graph)
-evidence = []
-for comp in cycles:
-    cs = set(comp)
-    for s in comp:
-        for t in graph[s]:
-            if t in cs:
-                evidence.append({'from': s, 'to': t, 'count': round(cnt[s][t], 1),
-                                 'top_folder_pairs': [[x, y, round(w, 1)] for (x, y), w in
-                                                      pairs[(s, t)].most_common(3)]})
-leaks = []
-for (s, t), pc in sorted(pairs.items()):
-    if kind.get(s) == 'platform' and kind.get(t) == 'business':
-        leaks.append({'from': s, 'to': t, 'count': round(sum(pc.values()), 1),
-                      'top_folder_pairs': [[x, y, round(w, 1)] for (x, y), w in pc.most_common(3)]})
-leaks.sort(key=lambda x: -x['count'])
-dj['dependency_cycles'] = cycles
-dj['cycle_evidence'] = evidence
-dj['boundary_leaks'] = leaks
-dj['graph_quality'] = {l: r.get('resolved_share') for l, r in (inv.get('import_resolution') or {}).items()}
-dj['deps_fingerprint'] = C.paths_fingerprint(doms)
-C.write_json(a.domains, dj, indent=2)
-print(json.dumps({'edges': sum(len(g) for g in graph.values()), 'cycles': cycles,
-                  'cohesion': {d['id']: d['cohesion'] for d in doms},
-                  'platform_to_business': [(x['from'], x['to'], x['count']) for x in leaks[:10]],
-                  'test_import_weight_ignored': round(test_w, 1),
-                  'graph_quality': dj['graph_quality']}, indent=1))
+graph = {d['id']: (d['depends_on'] if d.get('kind') not in NO_CYCLE_SOURCE else []) for d in doms}
+index, low, onstk, stk, sccs, n = {}, {}, set(), [], [], [0]
+_sys.setrecursionlimit(max(1000, 4 * len(graph) + 100))
+def strong(v):
+    index[v] = low[v] = n[0]; n[0] += 1; stk.append(v); onstk.add(v)
+    for w in graph[v]:
+        if w not in index:
+            strong(w); low[v] = min(low[v], low[w])
+        elif w in onstk:
+            low[v] = min(low[v], index[w])
+    if low[v] == index[v]:
+        comp = []
+        while True:
+            w = stk.pop(); onstk.discard(w); comp.append(w)
+            if w == v:
+                break
+        if len(comp) > 1:
+            sccs.append(sorted(comp))
+for v in graph:
+    if v not in index:
+        strong(v)
+dj['dependency_cycles'] = sorted(sccs)
+dj['boundary_violations'] = violations
+tmp = a.domains + '.tmp'  # atomic rewrite: a crash never leaves a half-written domains.json
+with open(tmp, 'w') as fh:
+    json.dump(dj, fh, indent=2)
+    fh.flush(); os.fsync(fh.fileno())
+os.replace(tmp, a.domains)
+edges = sum(len(d['depends_on']) for d in doms)
+print(json.dumps({'edges': edges, 'cycle_edges': sum(len(g) for g in graph.values()), 'cycles': dj['dependency_cycles'],
+                  'boundary_violations': violations,
+                  'cohesion': {d['id']: [d['cohesion'], d.get('confidence'), d['imports_total']] for d in doms}}, indent=1))

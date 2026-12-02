@@ -1,140 +1,203 @@
 #!/usr/bin/env python3
-"""From domains.json write, under --out (deterministic, atomic):
-  analysis-prompts.json   business and platform domains: include/exclude lists and additionalPlanContext;
-                          other kinds are listed under "skipped". Carries prompts_fingerprint.
-  configs/<id>.json       {"additionalPlanContext": ...}, ready for `atx custom def exec --configuration`.
-  scope/<id>.txt          the full include/exclude list (the prompt points to it when it has to shorten lists).
-  sparse/<id>.txt         git sparse-checkout patterns (non-cone) per domain, special characters escaped.
+"""From domains.json, write analysis-prompts.json (explicit include/exclude lists) and sparse/<id>.txt.
 
-Usage: make_prompts.py --domains domains.json --out ATXDocumentation/domain-split [--allow-stale-deps]
+Usage: make_prompts.py --repo <repo> --domains <domains.json> --out <repo>/ATXDocumentation/domain-split
+Only business and platform domains get a prompt; others are listed under "skipped" with their kind.
+Every additionalPlanContext aims at MAX_CTX (3,900) characters, below the atx limit of 4,096. The include
+list is never cut: free text (description, dependency names, exclude list) is shortened first. The script
+exits 1 if a prompt still reaches the atx limit (measured as characters, UTF-8 bytes and JSON-escaped length).
+
+Sparse files hold, in this order: the root build files, the domain's folders (shallowest rule first, since
+the last matching pattern wins), then the build and manifest files of every ancestor folder of each included
+path (non-recursive, only files git tracks). Pattern lines are gitignore-escaped.
 """
-import os
-import sys
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from check_platform import require_supported_os, require_domain_split_path, require_safe_ids  # noqa: E402
+require_supported_os()  # not on Windows: exit 3 with a clear message there
+import argparse, json, os, re, subprocess
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import common as C  # noqa: E402
-import argparse  # noqa: E402
-import json  # noqa: E402
-
-ROOT_FILES = ['/' + b for b in C.BUILD_FILES] + ['/README*']
-MAX_CTX = 3900          # atx rejects configuration values over 4096 characters
-MAX_DESC = 600
-MAX_NAME = 100
-MAX_DEPS = 15
+ROOT_FILES = ['/pom.xml', '/build.gradle', '/build.gradle.kts', '/settings.gradle', '/settings.gradle.kts',
+              '/package.json', '/composer.json', '/Gemfile', '/pyproject.toml', '/setup.py', '/project.clj',
+              '/deps.edn', '/go.mod', '/Cargo.toml', '/README*']
+# Build and manifest files looked up in every ancestor folder of an included path (relative to that folder).
+MARKERS = ['pom.xml', 'build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts',
+           'package.json', 'composer.json', 'setup.py', 'setup.cfg', 'pyproject.toml', 'Gemfile', '*.gemspec',
+           'go.mod', 'Cargo.toml', '__manifest__.py', 'etc/module.xml', 'deps.edn', 'project.clj']
+ANALYSE = {'business', 'platform'}
+ATX_LIMIT = 4096  # atx limit for clientMetadata.configuration values, in characters
+MAX_CTX = 3900    # safety margin below ATX_LIMIT
+DESC_CAP, DEPS_CAP = 600, 800
 
 ap = argparse.ArgumentParser()
-ap.add_argument('--domains', required=True)
-ap.add_argument('--out', required=True)
-ap.add_argument('--allow-stale-deps', action='store_true')
+ap.add_argument('--repo', required=True); ap.add_argument('--domains', required=True); ap.add_argument('--out', required=True)
 a = ap.parse_args()
-dj, err = C.load_domains(a.domains)
-if err:
-    sys.exit('ERROR: ' + err)
-doms = dj['domains']
-if not a.allow_stale_deps and dj.get('deps_fingerprint') != C.paths_fingerprint(doms):
-    sys.exit('ERROR: depends_on is missing or stale; run derive_deps.py (and the validator) before make_prompts.py')
+require_domain_split_path(a.out, a.repo)  # write scope: only <repo>/ATXDocumentation/domain-split
+with open(a.domains) as fh:
+    doms = json.load(fh)['domains']
+require_safe_ids([d.get('id') for d in doms])  # ids become sparse/<id>.txt file names
+norm = lambda p: os.path.normpath(p).strip('/')
 by_id = {d['id']: d for d in doms}
-owner = {}
-for d in doms:
-    for p in d['paths']:
-        q, e = C.norm_rel(p)
-        if q:
-            owner[q] = d['id']
+owner = {norm(p): d['id'] for d in doms for p in d.get('paths', [])}
+
+try:  # tracked files, relative to --repo (ls-files prints paths relative to the current directory)
+    tracked = set(subprocess.run(['git', 'ls-files', '-z'], cwd=a.repo, capture_output=True, check=True)
+                  .stdout.decode('utf-8', 'surrogateescape').split('\0')) - {''}
+except (OSError, subprocess.CalledProcessError):
+    tracked = None  # not a git checkout: write the marker patterns without checking they exist
+gemspecs = {}  # folder -> tracked *.gemspec files directly in it
+for f in sorted(tracked or ()):
+    if f.endswith('.gemspec') and '/' in f:
+        gemspecs.setdefault(f.rsplit('/', 1)[0], []).append(f)
 
 
-def esc(path):
-    """Escape a literal path for a gitignore-style sparse pattern."""
-    out = []
-    for ch in path:
-        if ch in '\\*?[!# ':
-            out.append('\\' + ch)
-        else:
-            out.append(ch)
-    return ''.join(out)
+def esc(p):
+    """Escape gitignore-special characters so a path matches literally (pages/[id], a#b, trailing space)."""
+    p = re.sub(r'([\\\[\]?*!#])', r'\\\1', p)
+    if p.startswith(' '):
+        p = '\\' + p
+    if p.endswith(' '):
+        p = p[:-1] + '\\ '
+    return p
 
 
 def excludes_for(d):
-    """Explicit exclude_paths plus any other domain's path nested in d's paths whose nearest owner is d."""
-    mine = {C.norm_rel(p)[0] for p in d['paths']} - {None}
-    ex = {C.norm_rel(e)[0] for e in d.get('exclude_paths', [])} - {None}
+    """Nested paths inside d's paths owned by other domains (explicit list plus any the validator would demand)."""
+    mine = [norm(p) for p in d.get('paths', [])]
+    ex = {norm(e) for e in d.get('exclude_paths', [])}
     for q, j in owner.items():
-        if j == d['id']:
-            continue
-        anc = next((x for x in C.ancestors(C.parent(q)) if x in owner), None)
-        if anc in mine:
+        if j != d['id'] and any(q.startswith(p + '/') for p in mine):
             ex.add(q)
     return sorted(ex)
 
 
-def clip(s, n):
-    s = ' '.join(str(s).split())
-    return s if len(s) <= n else s[:n - 3].rstrip() + '...'
+def ancestor_markers(inc):
+    """Build/manifest files directly in each ancestor folder (not the root, not recursive) of the included paths."""
+    dirs = sorted({'/'.join(p.split('/')[:i]) for p in inc for i in range(1, p.count('/') + 1)})
+    out = []
+    for anc in dirs:
+        for m in MARKERS:
+            if tracked is None:
+                pat = esc(anc) + '/' + m  # '*' in '*.gemspec' stays a wildcard
+                out.append('/' + pat)
+            elif '*' in m:
+                out += ['/' + esc(f) for f in gemspecs.get(anc, [])]
+            elif f'{anc}/{m}' in tracked:
+                out.append('/' + esc(f'{anc}/{m}'))
+    return out
 
 
-def join_fit(items, room):
-    shown = []
-    for p in items:
-        if len(', '.join(shown + [p])) > room:
-            break
-        shown.append(p)
-    return shown
+def sparse_lines(d, inc, exc):
+    """Non-cone sparse-checkout patterns. The last matching pattern wins, so rules are written shallowest
+    first: a deeper include or exclude always overrides the rule of its parent folder. Ancestor build files
+    come last so an exclude of a parent folder cannot drop them."""
+    lines = list(ROOT_FILES)
+    if d.get('root_files'):
+        lines += ['/*', '!/*/']  # every file directly in the repository root, no folders
+    rules = [(p, True) for p in inc] + [(e, False) for e in exc]
+    rules.sort(key=lambda r: (r[0].count('/'), r[0]))
+    lines += [(f'/{esc(p)}/' if keep else f'!/{esc(p)}/') for p, keep in rules]
+    for m in ancestor_markers(inc):
+        if m not in lines:
+            lines.append(m)
+    return lines
 
 
-for sub in ('sparse', 'scope', 'configs'):
-    os.makedirs(os.path.join(a.out, sub), exist_ok=True)
+def cap(s, n):
+    return s if len(s) <= n else s[:max(0, n - 3)].rstrip() + '...'
+
+
+def size(s):
+    """Length as atx may count it: characters, UTF-8 bytes or JSON-escaped characters, whichever is largest."""
+    return max(len(s), len(s.encode('utf-8')), len(json.dumps(s)) - 2)
+
+
+def brace_list(paths):
+    """Lossless short form of a path list: spree/core/{a,b/{c,d}}/ means spree/core/a/, .../b/c/, .../b/d/."""
+    if not paths:
+        return ""
+    tree = {}
+    for p in paths:
+        node = tree
+        for part in p.split('/'):
+            node = node.setdefault(part, {})
+        node[''] = {}  # marks a listed path
+
+    def render(node):
+        parts = []
+        for k in sorted(x for x in node if x):
+            sub, s = node[k], k
+            while len(sub) == 1 and '' not in sub:
+                (k2, sub), = sub.items()
+                s += '/' + k2
+            r = render(sub)
+            parts.append(s + ('/' + r if r else ''))
+        if '' in node and parts:
+            parts.insert(0, '')  # the folder itself and folders below it are both listed
+        return parts[0] if len(parts) == 1 else ('{' + ','.join(parts) + '}' if parts else '')
+    return render(tree) + '/'
+
+
+def build_text(d, inc, exc, dep_ids, desc_cap, deps_named, exc_full, braces=False):
+    root = ' and the files in the repository root' if d.get('root_files') else ''
+    if deps_named:
+        deps = ', '.join(f"{x} ({by_id[x]['name']})" for x in dep_ids)
+    else:
+        deps = ', '.join(dep_ids)
+    deps = cap(deps, DEPS_CAP) or 'none'
+    desc = cap(d.get('description', ''), desc_cap)
+    if not exc:
+        excl = ''
+    elif exc_full:
+        excl = f"EXCLUDE these subdirectories, which belong to other domains and are not in this checkout: {', '.join(e + '/' for e in exc)}. "
+    else:
+        excl = f"EXCLUDE: {len(exc)} subdirectories inside the included ones belong to other domains and are not in this checkout. "
+    return (f"Domain: {cap(d['name'], 120)} (id {d['id']}). " + (f"{desc} " if desc else '')
+            + "This checkout is a sparse worktree that holds only this domain's files. "
+            + (f"INCLUDE only these directories{root} (braces group folders: a/{{b,c}}/ means a/b/ and a/c/): "
+               f"{brace_list(inc)}. " if braces else
+               f"INCLUDE only these directories{root}: {', '.join(p + '/' for p in inc)}. ") + excl
+            + "Document only files present in this checkout; never cite a file path outside the INCLUDE list. "
+            "Refer to code of other domains only by domain id and name (for example the class or endpoint name "
+            f"plus the domain id), never by file path. This domain depends on: {deps}.")
+
+
+def prompt_text(d, inc, exc, dep_ids):
+    """Shorten free text step by step until the prompt fits MAX_CTX. The include list is never cut: when the
+    full list does not fit, it is written in the lossless brace form, then free text is shortened again."""
+    text = ''
+    steps = [(DESC_CAP, True, True), (DESC_CAP, True, False), (300, True, False), (300, False, False), (0, False, False)]
+    for braces in (False, True):
+        for desc_cap, deps_named, exc_full in steps:
+            text = build_text(d, inc, exc, dep_ids, desc_cap, deps_named, exc_full, braces)
+            if size(text) <= MAX_CTX:
+                return text
+    return text
+
+
+os.makedirs(os.path.join(a.out, 'sparse'), exist_ok=True)
 prompts, skipped = [], []
 for d in doms:
-    inc = sorted({C.norm_rel(p)[0] for p in d['paths']} - {None})
+    inc = sorted(norm(p) for p in d.get('paths', []))
     exc = excludes_for(d)
-    reinc = sorted(p for p in inc if any(C.under(p, e) for e in exc))
-    above = sorted({x for p in inc for x in C.ancestors(C.parent(p))})   # module build files above the paths
-    ctx = ['/%s/%s' % (esc(x), b) for x in above for b in C.BUILD_FILES]
-    lines = (list(ROOT_FILES) + ctx + ['/%s/' % esc(p) for p in inc if p not in reinc] + ['!/%s/' % esc(e) for e in exc]
-             + ['/%s/' % esc(p) for p in reinc])
-    C.atomic_write(os.path.join(a.out, 'sparse', d['id'] + '.txt'), '\n'.join(lines) + '\n')
-    C.atomic_write(os.path.join(a.out, 'scope', d['id'] + '.txt'),
-                   '# scope of domain %s (%s)\n# INCLUDE\n%s\n# EXCLUDE (other domains)\n%s\n'
-                   % (d['id'], d.get('kind'), '\n'.join(p + '/' for p in inc), '\n'.join(e + '/' for e in exc)))
-    if d.get('kind') not in C.ANALYSE:
+    with open(os.path.join(a.out, 'sparse', f"{d['id']}.txt"), 'w') as fh:
+        fh.write('\n'.join(sparse_lines(d, inc, exc)) + '\n')
+    if d.get('kind') not in ANALYSE:
         skipped.append({'id': d['id'], 'kind': d.get('kind')})
         continue
-    dl = [x for x in d.get('depends_on', []) if x in by_id]
-    deps = ', '.join('%s (%s)' % (x, clip(by_id[x]['name'], 40)) for x in dl[:MAX_DEPS])
-    deps = (deps + (' and %d more' % (len(dl) - MAX_DEPS) if len(dl) > MAX_DEPS else '')) or 'none'
-    scope_ref = 'ATXDocumentation/domain-scope/%s.txt' % d['id']
-    head = ('Domain: %s (id %s, kind %s). %s ' % (clip(d['name'], MAX_NAME), d['id'], d['kind'],
-                                                  clip(d['description'], MAX_DESC)))
-    tail = ('This domain depends on: %s. Treat all code outside the included directories as external dependencies: '
-            'name them at the boundary, but do not document their internals. The complete include/exclude list is '
-            'in %s in this checkout.' % (deps, scope_ref))
-    full = (head + 'INCLUDE only these directories: %s. ' % ', '.join(p + '/' for p in inc)
-            + ('EXCLUDE these subdirectories, which belong to other domains: %s. ' % ', '.join(e + '/' for e in exc)
-               if exc else '') + tail)
-    if len(full) <= MAX_CTX:
-        text = full
-    else:
-        room = MAX_CTX - len(head) - len(tail) - 120
-        ri, re_ = int(room * 0.6), int(room * 0.4)
-        si = join_fit([p + '/' for p in inc], ri)
-        se = join_fit([e + '/' for e in exc], re_ + (ri - len(', '.join(si))))
-        text = (head + 'INCLUDE only these directories: %s%s. ' % (', '.join(si), ' and %d more' % (len(inc) - len(si))
-                                                                    if len(si) < len(inc) else '')
-                + ('EXCLUDE: %s%s. ' % (', '.join(se), ' and %d more' % (len(exc) - len(se)) if len(se) < len(exc)
-                                        else '') if exc else '') + tail)
-    if len(text) > MAX_CTX:
-        sys.exit('ERROR: prompt for %s is %d characters even after shortening' % (d['id'], len(text)))
-    C.write_json(os.path.join(a.out, 'configs', d['id'] + '.json'), {'additionalPlanContext': text}, indent=2)
+    dep_ids = [x for x in d.get('depends_on', []) if x in by_id]
+    text = prompt_text(d, inc, exc, dep_ids)
     prompts.append({'id': d['id'], 'kind': d['kind'], 'include': inc, 'exclude': exc, 'loc': d.get('loc'),
-                    'additionalPlanContext': text, 'context_chars': len(text),
-                    'config': 'configs/%s.json' % d['id'], 'sparse': 'sparse/%s.txt' % d['id'],
-                    'scope': 'scope/%s.txt' % d['id'], 'lists_shortened': text != full})
+                    'additionalPlanContext': text, 'context_chars': size(text)})
 prompts.sort(key=lambda p: (-(p['loc'] or 0), p['id']))
-C.write_json(os.path.join(a.out, 'analysis-prompts.json'),
-             {'prompts_fingerprint': C.prompts_fingerprint(doms), 'prompts': prompts, 'skipped': skipped}, indent=2)
-known = {d['id'] for d in doms}
-stale = sorted(f for sub in ('sparse', 'scope', 'configs') for f in os.listdir(os.path.join(a.out, sub))
-               if os.path.splitext(f)[0] not in known and not f.startswith('.'))
-print('prompts: %d, skipped: %d (%s)' % (len(prompts), len(skipped),
-                                         ', '.join('%s:%s' % (s['id'], s['kind']) for s in skipped)))
-if stale:
-    print('WARN files for domains that no longer exist (delete them by hand if unwanted): ' + ', '.join(stale))
+with open(os.path.join(a.out, 'analysis-prompts.json'), 'w') as fh:
+    json.dump({'prompts': prompts, 'skipped': skipped}, fh, indent=2)
+longest = max((p['context_chars'] for p in prompts), default=0)
+over = [p['id'] for p in prompts if p['context_chars'] > MAX_CTX]
+print(f"prompts: {len(prompts)}, skipped: {len(skipped)} ({', '.join(s['id'] + ':' + str(s['kind']) for s in skipped)}), "
+      f"longest additionalPlanContext: {longest} chars (target {MAX_CTX}, limit {ATX_LIMIT})")
+if over:
+    print(f"WARNING over the {MAX_CTX} target (include list kept whole): {', '.join(over)}")
+if longest >= ATX_LIMIT:
+    print('ERROR additionalPlanContext over the atx limit; split the domain or merge its folders into fewer paths')
+    _sys.exit(1)

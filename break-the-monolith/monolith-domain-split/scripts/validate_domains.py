@@ -1,368 +1,239 @@
 #!/usr/bin/env python3
-"""Validate domains.json and write per-domain loc and languages into it (deterministic).
+"""Validate domains.json: schema, kinds, deps, paths, explicit exclusions, full coverage, no overlap, sizes.
 
-Checks: strict schema; unique kebab-case ids; kinds; depends_on ids; every path relative, inside the repository,
-an existing folder, not '.', no globs; no path in two domains; every owned path nested in another domain's path
-listed in that domain's exclude_paths; every exclude_paths entry inside one of the domain's own paths AND owned by
-another domain or listed in unassigned_paths; coverage (uncovered code LOC <= --max-uncovered) with exclusions
-honoured; size bounds; TODO descriptions; confidence 'high' only with cohesion >= --min-high-cohesion; depends_on
-not stale (derive_deps.py fingerprint).
-
---final also checks every output file, one prompt + sparse + config + scope file per business/platform domain,
-the DOMAINS.md sections, that every dependency cycle is listed under "Boundary violations", the business share,
-and that git shows no change outside ATXDocumentation/. "--final exits 0" is the exit criterion of the TD.
-
-Coverage uses file-index.json.gz from inventory.py (same basis), unless --rescan, or the index is missing, or HEAD
-moved since the inventory. Exit 0 = PASS, 1 = FAIL, 2 = unreadable input.
+Usage: validate_domains.py --repo <repo> --domains <repo>/ATXDocumentation/domain-split/domains.json [--max-uncovered 0.02]
+Read-only. Prints a JSON report (code_loc, uncovered_loc, loc_by_kind, domain_loc, domain_languages), then WARN and
+ERROR lines, then `RESULT PASS` (exit 0) or `RESULT FAIL` (exit 1).
 """
-import os
-import sys
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from check_platform import require_supported_os, ID_RE  # noqa: E402
+require_supported_os()  # not on Windows: exit 3 with a clear message there
+import argparse, json, os, sys, collections
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import common as C  # noqa: E402
-import argparse  # noqa: E402
-import collections  # noqa: E402
-import json  # noqa: E402
-import re  # noqa: E402
-import subprocess  # noqa: E402
+# Keep CODE_EXT (same text as in inventory.py), SKIP, MAX_FILE and the line count identical to inventory.py
+# (same LOC basis).
+CODE_EXT = {'.java': 'Java', '.kt': 'Kotlin', '.kts': 'Kotlin', '.scala': 'Scala', '.groovy': 'Groovy',
+            '.py': 'Python', '.js': 'JavaScript', '.jsx': 'JavaScript', '.mjs': 'JavaScript', '.cjs': 'JavaScript',
+            '.ts': 'TypeScript', '.tsx': 'TypeScript', '.php': 'PHP', '.phtml': 'PHP', '.rb': 'Ruby', '.erb': 'Ruby',
+            '.clj': 'Clojure', '.cljs': 'Clojure', '.cljc': 'Clojure', '.go': 'Go', '.rs': 'Rust', '.cs': 'C#',
+            '.c': 'C', '.h': 'C', '.cpp': 'C++', '.cc': 'C++', '.cxx': 'C++', '.hpp': 'C++', '.hxx': 'C++',
+            '.m': 'Objective-C', '.mm': 'Objective-C', '.swift': 'Swift', '.dart': 'Dart', '.sql': 'SQL',
+            '.pls': 'PL/SQL', '.pkb': 'PL/SQL', '.pks': 'PL/SQL', '.vue': 'Vue',
+            '.jsp': 'JSP', '.jspx': 'JSP', '.tag': 'JSP', '.aspx': 'ASP.NET', '.ascx': 'ASP.NET',
+            '.cshtml': 'Razor', '.razor': 'Razor', '.vb': 'Visual Basic', '.bas': 'Visual Basic',
+            '.cls': 'Visual Basic', '.frm': 'Visual Basic', '.cbl': 'COBOL', '.cob': 'COBOL', '.cpy': 'COBOL',
+            '.pl': 'Perl', '.pm': 'Perl', '.r': 'R', '.lua': 'Lua', '.sh': 'Shell', '.bash': 'Shell',
+            '.ex': 'Elixir', '.exs': 'Elixir', '.erl': 'Erlang', '.fs': 'F#', '.hs': 'Haskell', '.ml': 'OCaml',
+            '.pas': 'Pascal', '.abap': 'ABAP', '.rpgle': 'RPG'}
+SKIP = {'.git', 'node_modules', 'vendor', 'target', 'build', 'dist', '__pycache__', '.idea', '.gradle', '.svn', '.hg',
+        'bower_components', '.tox', 'venv', '.venv', 'ATXDocumentation'}
+MAX_FILE = 2_000_000
+MAX_LOC = 300_000          # business/platform domains above this are an error
+MIN_BUSINESS_LOC = 20_000  # business domains below this should be merged (warning)
+
+
+def walk_tracked(repo, skip):
+    """Yield (root, dirs, files) like os.walk, but only for files git tracks (build output and other
+    untracked files are ignored). Falls back to a sorted os.walk with a skip list outside a git checkout."""
+    import subprocess
+    try:
+        out = subprocess.run(['git', '-C', repo, 'ls-files', '-z'], capture_output=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        out = None
+    if not out:
+        for root, dirs, files in os.walk(repo):
+            dirs[:] = sorted(d for d in dirs if d not in skip)
+            yield root, dirs, sorted(files)
+        return
+    by_dir = {}
+    for p in out.decode('utf-8', 'replace').split('\0'):
+        if not p or p.split('/')[0] == 'ATXDocumentation':
+            continue
+        d, f = os.path.split(p)
+        by_dir.setdefault(d, []).append(f)
+    for d, files in sorted(by_dir.items()):
+        yield os.path.join(repo, d) if d else repo, [], sorted(files)
+
+
+KINDS = {'business', 'platform', 'generated', 'vendored', 'migration', 'tooling'}
+CONFIDENCE = {'high', 'medium', 'low'}
+NO_CYCLE_SOURCE = {'platform', 'tooling', 'generated'}  # their outgoing edges are ignored for cycles (as derive_deps.py)
+MIN_COHESION_IMPORTS = 20  # fewer resolved imports than this: cohesion is too noisy to check confidence against
 
 ap = argparse.ArgumentParser()
-ap.add_argument('--repo', required=True)
-ap.add_argument('--domains', required=True)
-ap.add_argument('--inventory', help='inventory.json (default: next to domains.json)')
-ap.add_argument('--rescan', action='store_true', help='count LOC from disk instead of file-index.json.gz')
-ap.add_argument('--no-write', action='store_true', help='do not write loc/languages into domains.json')
-ap.add_argument('--final', action='store_true', help='also check every output file (exit criterion)')
+ap.add_argument('--repo', required=True); ap.add_argument('--domains', required=True)
 ap.add_argument('--max-uncovered', type=float, default=0.02)
-ap.add_argument('--max-loc', type=int, default=300000)
-ap.add_argument('--small-loc', type=int, default=20000)
-ap.add_argument('--min-high-cohesion', type=float, default=0.7)
-ap.add_argument('--min-business-share', type=float, default=0.5)
 a = ap.parse_args()
-repo = os.path.abspath(a.repo)
-real_repo = os.path.realpath(repo)
-errs, warns = [], []
-
-doc, err = C.load_domains(a.domains)
-if err:
-    print('ERROR', err)
-    print('RESULT FAIL')
-    sys.exit(2)
-doms = doc['domains']
+repo = os.path.abspath(a.repo); errs = []; warns = []
+with open(a.domains) as fh:
+    dj = json.load(fh)
+doms = (dj.get('domains') if isinstance(dj, dict) else None) or []
+doms = [x for x in doms if isinstance(x, dict)]
 if not doms:
     errs.append('no domains')
-TOP_KEYS = {'repository', 'code_loc', 'primary_languages', 'grouping_signal', 'domains', 'unassigned_paths',
-            'dependency_cycles', 'cycle_evidence', 'boundary_leaks', 'graph_quality', 'deps_fingerprint',
-            'generated_by', 'notes'}
-DOM_KEYS = {'id', 'name', 'kind', 'description', 'paths', 'exclude_paths', 'root_files', 'loc', 'languages',
-            'entry_points', 'depends_on', 'dependency_counts', 'confidence', 'cohesion', 'internal_imports',
-            'outgoing_imports', 'notes'}
-REQ = ('id', 'name', 'kind', 'description', 'paths', 'depends_on', 'confidence')
-for k in sorted(set(doc) - TOP_KEYS):
-    warns.append('unknown top-level key %r (ignored)' % k)
-if doc.get('grouping_signal') not in ('build-modules', 'packages', 'directories', 'other'):
-    errs.append('grouping_signal must be one of build-modules, packages, directories, other')
-ids = [d.get('id') if isinstance(d, dict) else None for d in doms]
-for i, n in collections.Counter(ids).items():
-    if n > 1:
-        errs.append('duplicate id %s' % i)
+ids = [x.get('id') for x in doms]
+if len(set(ids)) != len(ids):
+    errs.append('duplicate ids: ' + ', '.join(sorted({str(i) for i in ids if ids.count(i) > 1})))
+norm = lambda p: os.path.normpath(p).strip('/')
 
 
-def check_path(i, p, what):
-    q, e = C.norm_rel(p)
-    if e:
-        errs.append('%s: %s %s' % (i, what, e))
-        return None
-    full = os.path.join(repo, q)
-    rp = os.path.realpath(full)
-    if not (rp == real_repo or rp.startswith(real_repo + os.sep)):
-        errs.append('%s: %s %s resolves outside the repository' % (i, what, p))
-        return None
-    if not os.path.isdir(full):
-        errs.append('%s: %s %s is not a directory' % (i, what, p))
-        return None
-    return q
+def str_list(x, key):
+    v = x.get(key, [])
+    if not isinstance(v, list) or not all(isinstance(s, str) for s in v):
+        errs.append(f"{x.get('id')}: {key} must be a list of strings")
+        return []
+    return v
 
 
-unassigned = []
-ua = doc.get('unassigned_paths', [])
-if not isinstance(ua, list):
-    errs.append('unassigned_paths must be a list')
-    ua = []
-for p in ua:
-    q = check_path('unassigned_paths', p, 'path')
-    if q:
-        unassigned.append(q)
-
-owner, root_owner, clean = {}, None, []
+owner = {}          # path -> domain id
+excluded = collections.defaultdict(set)  # path -> ids of domains that exclude it
+root_owner = None
 for x in doms:
-    if not isinstance(x, dict):
-        errs.append('every domain must be an object')
-        continue
     i = x.get('id')
-    for k in REQ:
+    for k in ('id', 'name', 'kind', 'description', 'paths', 'depends_on', 'confidence'):
         if k not in x:
-            errs.append('%s: missing %s' % (i, k))
-    for k in sorted(set(x) - DOM_KEYS):
-        warns.append('%s: unknown key %r (ignored)' % (i, k))
-    if not isinstance(i, str) or not re.match(r'^[a-z0-9]+(-[a-z0-9]+)*$', i):
-        errs.append('%r: id must be kebab-case (a-z, 0-9, -)' % (i,))
-    if not isinstance(x.get('name'), str) or not x.get('name', '').strip():
-        errs.append('%s: name must be a non-empty string' % i)
-    if x.get('kind') not in C.KINDS:
-        errs.append('%s: kind must be one of %s' % (i, ', '.join(C.KINDS)))
-    desc = x.get('description')
-    if not isinstance(desc, str) or not desc.strip():
-        errs.append('%s: description must be a non-empty string' % i)
-    elif 'TODO' in desc:
-        errs.append('%s: description still says TODO; write the business purpose (1-3 sentences)' % i)
-    elif len(desc) > 600:
-        warns.append('%s: description has %d characters; prompts keep the first 600' % (i, len(desc)))
-    if x.get('confidence') not in C.CONFIDENCE:
-        errs.append('%s: confidence must be high, medium or low' % i)
-    for k, typ, tn in (('paths', list, 'list'), ('exclude_paths', list, 'list'), ('depends_on', list, 'list'),
-                       ('entry_points', list, 'list'), ('root_files', bool, 'true/false'),
-                       ('languages', dict, 'object'), ('dependency_counts', dict, 'object')):
-        if k in x and not isinstance(x[k], typ):
-            errs.append('%s: %s must be a %s' % (i, k, tn))
-    if 'loc' in x and (not isinstance(x['loc'], int) or isinstance(x['loc'], bool)):
-        errs.append('%s: loc must be an integer' % i)
-    paths = x.get('paths') if isinstance(x.get('paths'), list) else []
-    excl = x.get('exclude_paths') if isinstance(x.get('exclude_paths'), list) else []
-    deps = x.get('depends_on') if isinstance(x.get('depends_on'), list) else []
-    for dep in deps:
-        if dep not in ids or dep == i:
-            errs.append('%s: unknown or self dependency %s' % (i, dep))
-    if x.get('root_files') is True:
+            errs.append(f'{i}: missing {k}')
+    if not isinstance(i, str) or not ID_RE.match(i):
+        errs.append(f'{i}: id must be kebab-case ([a-z0-9] words joined by -)')
+    if x.get('kind') not in KINDS:
+        errs.append(f"{i}: kind must be one of {sorted(KINDS)}")
+    if x.get('confidence') not in CONFIDENCE:
+        errs.append(f"{i}: confidence must be one of {sorted(CONFIDENCE)}")
+    for dep in str_list(x, 'depends_on'):
+        if dep not in ids:
+            errs.append(f'{i}: unknown dependency {dep}')
+    if x.get('root_files'):
         if root_owner:
-            errs.append('root_files set on both %s and %s (exactly one domain owns root-level files)' % (root_owner, i))
-        else:
-            root_owner = i
-    if not paths and x.get('root_files') is not True:
-        errs.append('%s: paths is empty' % i)
-    mine = []
+            errs.append(f'root_files set on both {root_owner} and {i}')
+        root_owner = i
+    paths = str_list(x, 'paths')
+    if not paths and not x.get('root_files'):
+        errs.append(f'{i}: paths is empty')
     for p in paths:
-        q = check_path(i, p, 'path')
-        if not q:
+        q = norm(p)
+        if q in ('.', ''):
+            errs.append(f"{i}: '.' is not allowed as a path; use root_files for root-level files")
             continue
+        if p.startswith('/') or '*' in p or q.startswith('..'):
+            errs.append(f'{i}: bad path {p}')
+            continue
+        if not os.path.isdir(os.path.join(repo, q)):
+            errs.append(f'{i}: path not a directory {p}')
         if q in owner and owner[q] != i:
-            errs.append('path %s in both %s and %s' % (q, owner[q], i))
-            continue
-        if q in unassigned:
-            errs.append('%s: path %s is also in unassigned_paths' % (i, q))
+            errs.append(f'path {q} in both {owner[q]} and {i}')
         owner[q] = i
-        mine.append(q)
-    ex = []
-    for e in excl:
-        q = check_path(i, e, 'exclude_paths entry')
-        if q:
-            ex.append(q)
-    clean.append((i, mine, ex))
-if not root_owner:
-    warns.append('no domain has root_files: true; root-level files are uncovered')
+    mine = [norm(p) for p in paths]
+    for e in str_list(x, 'exclude_paths'):
+        q = norm(e)
+        excluded[q].add(i)
+        if not any(q.startswith(p + '/') for p in mine):
+            warns.append(f'{i}: exclude_paths entry {e} is not inside any of its paths (ignored)')
 
-# nested paths: the nearest owned ancestor's domain must exclude it (prefix index: O(paths x depth))
-excl_of = {i: set(ex) for i, mine, ex in clean}
+# Every nested path owned by another domain must be excluded explicitly by each enclosing domain, unless a
+# path of the nested path's own domain sits between them. Walk the ancestors of q from deepest to shallowest.
 for q, j in sorted(owner.items()):
-    anc = next((x for x in C.ancestors(C.parent(q)) if x in owner), None)
-    if anc and owner[anc] != j and q not in excl_of.get(owner[anc], ()):
-        errs.append('%s: owns %s but does not list nested path %s (owned by %s) in exclude_paths'
-                    % (owner[anc], anc, q, j))
-# excludes: inside one of my paths (nearest owned ancestor is mine) and owned by another domain or unassigned
-for i, mine, ex in clean:
-    for e in ex:
-        anc = next((x for x in C.ancestors(C.parent(e)) if x in owner), None)
-        if anc is None or owner[anc] != i:
-            errs.append('%s: exclude_paths entry %s is not inside one of its own paths' % (i, e))
-        elif owner.get(e) == i:
-            errs.append('%s: excludes %s, which it also owns' % (i, e))
-        elif e not in owner and e not in unassigned:
-            errs.append('%s: excludes %s, but no other domain owns it: give it to a domain or list it in '
-                        'unassigned_paths (otherwise it is silently left out of every analysis)' % (i, e))
+    parts = q.split('/'); seen_j = False
+    for n in range(len(parts) - 1, 0, -1):
+        p = '/'.join(parts[:n]); i = owner.get(p)
+        if i is None:
+            continue
+        if i != j and not seen_j and i not in excluded.get(q, ()):
+            errs.append(f'{i}: owns {p} but does not list nested path {q} (owned by {j}) in exclude_paths')
+        if i == j:
+            seen_j = True
 
-# coverage
-inv_path = a.inventory or C.sibling(a.domains, 'inventory.json')
-inv = None
-try:
-    inv = C.read_json(inv_path)
-except (OSError, ValueError):
-    pass
-basis, files, skipped = 'rescan', None, {}
-if not a.rescan and inv:
-    try:
-        fi = C.read_json(C.sibling(inv_path, inv.get('file_index', 'file-index.json.gz')))
-        head = C.git_head(repo)
-        if fi.get('head') and head and fi['head'] != head:
-            warns.append('HEAD moved since inventory.py (%s -> %s): rescanning; re-run inventory.py'
-                         % (fi['head'][:10], head[:10]))
+
+def find_owner(rel):
+    """Owner of a file directory: the deepest owned ancestor, unless that domain excludes a path in between
+    (then the file is uncovered, exactly as make_prompts.py leaves it out of the sparse checkout)."""
+    parts = rel.split(os.sep); excl_by = set()
+    for n in range(len(parts), 0, -1):
+        q = os.sep.join(parts[:n])
+        if q in owner:
+            return None if owner[q] in excl_by else owner[q]
+        excl_by |= excluded.get(q, set())
+    return None
+
+
+loc = collections.Counter(); langs = collections.defaultdict(collections.Counter)
+unc = 0; total = 0; uncl = collections.Counter()
+for root, dirs, files in walk_tracked(repo, SKIP):
+    rel = os.path.relpath(root, repo); rel = '' if rel == '.' else rel
+    o = find_owner(rel) if rel else root_owner
+    for f in files:
+        lang = CODE_EXT.get(os.path.splitext(f)[1].lower())
+        if not lang:
+            continue
+        try:
+            fp = os.path.join(root, f)
+            if os.path.getsize(fp) > MAX_FILE:  # same cap as inventory.py
+                continue
+            with open(fp, errors='ignore') as fh:
+                txt = fh.read()
+            n = txt.count('\n') + (1 if txt and not txt.endswith('\n') else 0)
+        except OSError:
+            continue
+        total += n
+        if o:
+            loc[o] += n; langs[o][lang] += n
         else:
-            files, basis = fi['files'], 'file-index'
-            skipped = {k: v.get('count', 0) for k, v in (fi.get('skipped_files') or {}).items()}
-    except (OSError, ValueError, KeyError):
-        warns.append('file-index.json.gz unreadable: rescanning')
-if files is None:
-    mode, files, sk, info = C.scan_code(repo)
-    skipped = {k: v[0] for k, v in sk.items()}
-own = C.Owners([x for x in doms if isinstance(x, dict)])
-ua_set = set(unassigned)
-loc, langs = collections.Counter(), collections.defaultdict(collections.Counter)
-unc = total = ua_loc = 0
-uncl = collections.Counter()
-for rel, lang, n, g in files:
-    total += n
-    o = own.of_file(rel)
-    if o:
-        loc[o] += n
-        langs[o][lang] += n
-    else:
-        unc += n
-        d = C.parent(rel)
-        if any(C.under(d, u) for u in ua_set):
-            ua_loc += n
-        uncl['/'.join(d.split('/')[:2]) if d else '(root files)'] += n
+            unc += n; uncl[rel or '(root files)'] += n
+for x in doms:
+    i = x.get('id'); n = loc[i]
+    if n == 0:
+        errs.append(f"{i}: covers no source")
+    elif n > MAX_LOC:
+        # business and platform domains get analysed, so an oversized one is an error; generated, vendored,
+        # migration and tooling code is never analysed, so a large one is only a warning
+        (errs if x.get('kind') in ('business', 'platform') else warns).append(
+            f"{i}: large ({n} LOC > {MAX_LOC}), split it by sub-package or class family")
+    elif x.get('kind') == 'business' and n < MIN_BUSINESS_LOC:
+        warns.append(f"{i}: small business domain ({n} LOC < {MIN_BUSINESS_LOC}), merge it into its closest neighbour")
 kinds = collections.Counter()
 for x in doms:
-    if not isinstance(x, dict):
-        continue
-    i, n = x.get('id'), loc[x.get('id')]
-    kinds[x.get('kind')] += n
-    if n == 0:
-        errs.append('%s: covers no source code' % i)
-    elif n > a.max_loc:
-        # business and platform domains get analysed, so an oversized one is an error; the other kinds only warn
-        (errs if x.get('kind') in C.ANALYSE else warns).append(
-            '%s: large (%d LOC > %d), split it by sub-package or class family' % (i, n, a.max_loc))
-    elif n < a.small_loc and x.get('kind') in C.ANALYSE and total >= 2 * a.small_loc:
-        warns.append('%s: small (%d LOC < %d), merge it into its closest neighbour' % (i, n, a.small_loc))
-    coh = x.get('cohesion')
-    if x.get('confidence') == 'high':
-        if coh is None:
-            warns.append('%s: confidence high but no cohesion yet (run derive_deps.py)' % i)
-        elif coh < a.min_high_cohesion:
-            errs.append('%s: confidence high needs cohesion >= %.2f, got %.2f' % (i, a.min_high_cohesion, coh))
-frac = unc / float(total) if total else 0.0
-if frac > a.max_uncovered:
-    errs.append('uncovered %d LOC = %.1f%% (limit %.1f%%); top: %s' % (unc, 100 * frac, 100 * a.max_uncovered,
-                                                                     uncl.most_common(5)))
-elif unc:
-    warns.append('uncovered %d LOC (%.2f%%, %d of them in unassigned_paths): %s' % (unc, 100 * frac, ua_loc,
-                                                                                    uncl.most_common(5)))
+    kinds[x.get('kind')] += loc[x.get('id')]
 non_bus = kinds['generated'] + kinds['vendored'] + kinds['migration']
-bshare = kinds['business'] / float(total - non_bus) if total - non_bus > 0 else 1.0
-if bshare < a.min_business_share:
-    (errs if a.final else warns).append(
-        'business domains hold %.0f%% of LOC outside generated/vendored/migration code (minimum %.0f%%)'
-        % (100 * bshare, 100 * a.min_business_share))
-graph = {x.get('id'): [d for d in (x.get('depends_on') or []) if d in ids] for x in doms if isinstance(x, dict)}
-cycles = C.sccs(graph)
-for c in cycles:
+if total and kinds['business'] < 0.5 * (total - non_bus):
+    warns.append(f"business domains hold only {kinds['business']} of {total - non_bus} LOC outside generated/vendored/migration code")
+for x in doms:  # cohesion (written by derive_deps.py) vs confidence
+    c, n = x.get('cohesion'), x.get('imports_total', 0)
+    if not isinstance(c, (int, float)) or isinstance(c, bool) or not isinstance(n, int) or n < MIN_COHESION_IMPORTS:
+        continue
+    if x.get('confidence') == 'high' and c < 0.5:
+        warns.append(f"{x.get('id')}: confidence high but cohesion {c:.2f} < 0.5 ({n} imports); lower confidence or regroup")
+    elif x.get('confidence') == 'low' and c > 0.8:
+        warns.append(f"{x.get('id')}: confidence low but cohesion {c:.2f} > 0.8 ({n} imports); consider raising confidence")
+graph = {x.get('id'): ([d for d in x.get('depends_on', []) if d in ids] if x.get('kind') not in NO_CYCLE_SOURCE else [])
+         for x in doms if isinstance(x.get('depends_on', []), list)}
+index, low, onstk, stk, sccs, counter = {}, {}, set(), [], [], [0]
+sys.setrecursionlimit(max(1000, 4 * len(graph) + 100))
+def strong(v):  # Tarjan's strongly connected components
+    index[v] = low[v] = counter[0]; counter[0] += 1; stk.append(v); onstk.add(v)
+    for w in graph.get(v, []):
+        if w not in index:
+            strong(w); low[v] = min(low[v], low[w])
+        elif w in onstk:
+            low[v] = min(low[v], index[w])
+    if low[v] == index[v]:
+        comp = []
+        while True:
+            w = stk.pop(); onstk.discard(w); comp.append(w)
+            if w == v:
+                break
+        if len(comp) > 1:
+            sccs.append(sorted(comp))
+for v in graph:
+    if v not in index:
+        strong(v)
+for c in sccs:
     warns.append('dependency cycle among: ' + ', '.join(c))
-fp = C.paths_fingerprint([x for x in doms if isinstance(x, dict)])
-if doc.get('deps_fingerprint') and doc['deps_fingerprint'] != fp:
-    errs.append('depends_on is stale (paths changed after derive_deps.py): re-run derive_deps.py')
-elif not doc.get('deps_fingerprint') and any(x.get('depends_on') for x in doms if isinstance(x, dict)):
-    errs.append('depends_on was not written by derive_deps.py: run it, never edit depends_on by hand')
-for k, v in sorted(skipped.items()):
-    if v:
-        warns.append('skipped %d files (%s); see inventory-summary.md' % (v, k))
-
-# --final: every output, prompts, DOMAINS.md sections, cycles listed, no source change
-if a.final:
-    out = os.path.dirname(os.path.abspath(a.domains))
-    for f in ('inventory.json', 'inventory-summary.md', 'file-index.json.gz', 'dir-edges.json.gz', 'domains.json',
-              'DOMAINS.md', 'analysis-prompts.json'):
-        if not os.path.isfile(os.path.join(out, f)):
-            errs.append('final: missing %s' % f)
-    if not doc.get('deps_fingerprint'):
-        errs.append('final: derive_deps.py has not been run')
-    try:
-        ap_doc = C.read_json(os.path.join(out, 'analysis-prompts.json'))
-    except (OSError, ValueError):
-        ap_doc = {}
-    want = {x['id'] for x in doms if isinstance(x, dict) and x.get('kind') in C.ANALYSE}
-    have = {p.get('id') for p in ap_doc.get('prompts', [])}
-    if ap_doc and ap_doc.get('prompts_fingerprint') != C.prompts_fingerprint(doms):
-        errs.append('final: analysis-prompts.json is stale: re-run make_prompts.py')
-    for i in sorted(want - have):
-        errs.append('final: no prompt for %s' % i)
-    for i in sorted(have - want):
-        errs.append('final: prompt for %s, which is not a business/platform domain' % i)
-    for i in sorted(want):
-        for sub, ext in (('sparse', 'txt'), ('scope', 'txt'), ('configs', 'json')):
-            if not os.path.isfile(os.path.join(out, sub, '%s.%s' % (i, ext))):
-                errs.append('final: missing %s/%s.%s' % (sub, i, ext))
-        cf = os.path.join(out, 'configs', i + '.json')
-        if os.path.isfile(cf):
-            try:
-                ctx = C.read_json(cf).get('additionalPlanContext', '')
-                if not ctx or len(ctx) > 4096:
-                    errs.append('final: configs/%s.json additionalPlanContext empty or over 4096 characters' % i)
-            except (OSError, ValueError):
-                errs.append('final: configs/%s.json is not valid JSON' % i)
-    md = ''
-    try:
-        with open(os.path.join(out, 'DOMAINS.md'), encoding='utf-8', errors='replace') as fh:
-            md = fh.read()
-    except OSError:
-        pass
-    if md:
-        heads = [ln.lstrip('#').strip().lower() for ln in md.splitlines() if ln.startswith('#')]
-        for h in ('grouping signal', 'domains', 'boundary violations', 'validator output', 'how to analyse each domain'):
-            if not any(x.startswith(h) for x in heads):
-                errs.append('final: DOMAINS.md has no "%s" section' % h)
-        m = re.search(r'^#+\s*boundary violations[^\n]*\n(.*?)(?=^#{1,2}\s|\Z)', md, re.M | re.S | re.I)
-        sect = m.group(1) if m else ''
-        for c in cycles:
-            if not all(re.search(r'\b%s\b' % re.escape(i), sect) for i in c):
-                errs.append('final: cycle %s is not listed under "Boundary violations" in DOMAINS.md' % ', '.join(c))
-        for i in ids:
-            if isinstance(i, str) and not re.search(r'\b%s\b' % re.escape(i), md):
-                errs.append('final: domain %s does not appear in DOMAINS.md' % i)
-        if 'TODO' in md:
-            errs.append('final: DOMAINS.md still contains TODO')
-    if C.is_git(repo):
-        st = subprocess.run(['git', '-C', repo, 'status', '--porcelain', '-z', '--untracked-files=all', '--', '.'],
-                            capture_output=True).stdout.decode('utf-8', 'replace')
-        top = subprocess.run(['git', '-C', repo, 'rev-parse', '--show-prefix'], capture_output=True,
-                             text=True).stdout.strip()
-        changed, ents, k = [], st.split('\0'), 0
-        while k < len(ents):
-            ent = ents[k]
-            k += 1
-            if ent[:1] in ('R', 'C'):
-                k += 1          # rename/copy: the next entry is the original path
-            if len(ent) > 3:
-                pth = ent[3:]
-                if top and pth.startswith(top):
-                    pth = pth[len(top):]
-                if not pth.startswith(C.OUTPUT_ROOT + '/'):
-                    changed.append(pth)
-        if changed:
-            errs.append('final: files changed outside ATXDocumentation/: %s' % ', '.join(changed[:10]))
-    else:
-        warns.append('final: not a git checkout, cannot check that no source file changed')
-
-# write deterministic loc / languages
-if not a.no_write:
-    changed = False
-    for x in doms:
-        if not isinstance(x, dict):
-            continue
-        lv, lg = loc[x.get('id')], dict(langs[x.get('id')].most_common(6))
-        if x.get('loc') != lv or x.get('languages') != lg:
-            x['loc'], x['languages'], changed = lv, lg, True
-    allc = collections.Counter()
-    for rel, lang, n, g in files:
-        allc[lang] += n
-    pl = dict(allc.most_common(6))
-    if doc.get('code_loc') != total or doc.get('primary_languages') != pl:
-        doc['code_loc'], doc['primary_languages'], changed = total, pl, True
-    if changed:
-        C.write_json(a.domains, doc, indent=2)
-
-print(json.dumps({'basis': basis, 'code_loc': total, 'uncovered_loc': unc, 'unassigned_loc': ua_loc,
-                  'loc_by_kind': dict(kinds), 'business_share': round(bshare, 3), 'domain_loc': dict(loc),
-                  'domains': len(doms), 'cycles': cycles, 'final': a.final}, indent=1))
+frac = unc / total if total else 0
+if frac > a.max_uncovered:
+    errs.append(f'uncovered {unc} LOC = {frac:.1%} (limit {a.max_uncovered:.0%}); top uncovered dirs: {uncl.most_common(5)}')
+print(json.dumps({'code_loc': total, 'uncovered_loc': unc, 'loc_by_kind': dict(kinds), 'domain_loc': dict(loc),
+                  'domain_languages': {k: dict(v.most_common()) for k, v in langs.items()},
+                  'domains': len(doms)}, indent=1))
 for w in warns:
     print('WARN', w)
 for e in errs:
