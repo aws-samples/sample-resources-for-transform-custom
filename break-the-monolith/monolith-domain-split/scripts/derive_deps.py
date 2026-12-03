@@ -78,6 +78,23 @@ for dname, c in sorted(inv.get('self_edges', {}).items()):  # same-directory imp
 if 'self_edges' not in inv:
     print('WARN inventory.json has no self_edges (old inventory.py); cohesion ignores same-directory imports')
 kind = {d['id']: d.get('kind') for d in doms}
+# Cohesion is a LOWER bound where the language links code without an import line (Java/Kotlin/Scala/C#/Groovy
+# classes in the same package, PHP autoloading), so those languages get lower thresholds.
+IMPLICIT_LINK_LANGS = {'Java', 'Kotlin', 'Scala', 'C#', 'Groovy', 'PHP'}
+THRESHOLDS = {'implicit': (0.45, 0.25), 'explicit': (0.70, 0.50)}  # (high >=, medium >=)
+MIN_IMPORTS_FOR_CONFIDENCE = 20
+
+
+def suggest_confidence(d):
+    c, n = d.get('cohesion'), d.get('imports_total', 0)
+    if c is None or n < MIN_IMPORTS_FOR_CONFIDENCE:
+        return 'low'  # too little import evidence to claim more
+    langs = d.get('languages') or {}
+    top = max(langs, key=langs.get) if langs else None
+    hi, med = THRESHOLDS['implicit' if top in IMPLICIT_LINK_LANGS else 'explicit']
+    return 'high' if c >= hi else ('medium' if c >= med else 'low')
+
+
 for d in doms:
     out = cnt[d['id']]; tot = sum(out.values())
     keep = {t: c for t, c in out.items() if c >= a.min_count and tot and c / tot >= a.min_share}
@@ -85,6 +102,11 @@ for d in doms:
     d['dependency_counts'] = {t: keep[t] for t in d['depends_on']}
     d['imports_internal'] = internal[d['id']]; d['imports_total'] = total[d['id']]
     d['cohesion'] = round(internal[d['id']] / total[d['id']], 3) if total[d['id']] else None
+    d['confidence_suggested'] = suggest_confidence(d)
+    # N2: confidence is set here, deterministically. The agent may keep a different value only by writing a
+    # one-line `confidence_reason`; then this script leaves its value alone.
+    if not str(d.get('confidence_reason') or '').strip():
+        d['confidence'] = d['confidence_suggested']
 violations = sorted(({'from': s, 'to': t, 'count': c} for s in cnt if kind.get(s) == 'platform'
                      for t, c in cnt[s].items() if kind.get(t) == 'business'),
                     key=lambda v: (-v['count'], v['from'], v['to']))

@@ -85,12 +85,12 @@ Record it as `grouping_signal` (`build-modules`, `packages`, `directories` or `o
 ### 4. Draft domains
 - **Business capabilities, not layers.** A domain is a business area (Patients, Orders, Billing). When code is layered (model / dao / service / web), group each entity's model, persistence, service and UI code into its business domain. **Never make a domain per layer** (`persistence`, `services-impl`, `validation`).
 - **Feature-named folders go to their feature.** A folder named after a feature (`api/dashboard/`) belongs to that feature's domain, even inside a shared parent folder. A feature-named file in a shared folder (`api/dashboard.ts`) stays with the domain that owns its folder; mention notable cases in `DOMAINS.md`.
-- **Sizing (one rule).** Each `business` domain holds 20k-300k LOC, ideally 50k-150k. So the number of business and platform domains is about `code_loc / 100,000`, but never more than `code_loc / 20,000` (1-3 below 100k LOC, at least 8 at 1M, about 30 at 3M). Merge a `business` domain under 20k LOC into its closest neighbour (the validator warns). Never merge unrelated subsystems to reach a count.
+- **Sizing (one rule).** Each `business` domain holds 20k-300k LOC. **IMPORTANT: aim for 50k-150k.** The validator warns on a business domain over 150k LOC: split it when it has clear sub-areas (sub-packages, addons, modules). Aim for at least `ceil(business LOC / 150,000)` business domains, and never fewer than 2 when the repository has over 300k LOC of code (validator error). So the number of business and platform domains is about `code_loc / 100,000`, but never more than `code_loc / 20,000` (1-3 below 100k LOC, at least 8 at 1M, about 30 at 3M). Merge a `business` domain under 20k LOC into its closest neighbour (the validator warns). Never merge unrelated subsystems to reach a count, and never merge business capabilities just to raise cohesion.
 - **CRITICAL: a `business` or `platform` domain over 300,000 LOC is a validator error.** Split it by sub-package or class family. Other kinds may exceed it (the validator only warns).
 - **Flat layered packages.** Paths are directories only. When one flat package holds several business entities, group each entity's model, service and DAO folders across the layers where folders allow it, and accept fewer, larger business domains. Record this in `DOMAINS.md` under "Known limits".
 - Set `kind` on every domain:
-  - `business`: a business capability. Most domains must be this.
-  - `platform`: cross-cutting code. Use one `shared-kernel` domain (utils, base classes, security, config, framework glue).
+  - `business`: a business capability. Most domains must be this. **IMPORTANT:** a domain model, a process or document engine, workflow, or reporting that holds business entities and rules (orders, invoices, patients, accounting, products) is `business`, even when many other domains import it. Only truly cross-cutting or technical code is `platform`. **CRITICAL: above 300k LOC of code, business domains must hold at least 35% of the business + platform LOC (validator error; under 50% is a warning, normal only for framework-heavy monoliths).**
+  - `platform`: cross-cutting code. Use one `shared-kernel` domain (utils, base classes, security, config, framework glue). Technical services are `platform` too, even when large: protocol servers (MCP, gRPC, RPC), SDKs and client libraries, integration adapters, connectors, drivers, gateways and proxies. The validator warns when a `business` domain's id or name looks like one of these.
   - `generated`: generated code (for example `X_*` model classes, protobuf output).
   - `vendored`: third-party code copied in (`vendor/`, `third_party/`, `*/static/lib`, minified bundles).
   - `migration`: schema or data migration scripts. Put **all** versioned migration folders (`migration/<version>/...`, per-dialect copies included) in **one** `schema-migrations` domain. Never one domain per version or dialect.
@@ -105,7 +105,7 @@ Record it as `grouping_signal` (`build-modules`, `packages`, `directories` or `o
 - Files directly in the repository root (build files, README) go to the `shared-kernel` domain through `"root_files": true`. Set it on exactly one domain.
 - Never invent paths. Put a path you cannot place in `unassigned_paths` with a reason in `DOMAINS.md`; it counts as uncovered.
 
-**Checked by scripts:** the path rules above, schema, coverage >= 98% (`unassigned_paths` itself is not checked), no overlap, 300k error, 20k warning, prompt length, `depends_on`, `confidence`/`cohesion` warning. **Agent judgement (unchecked):** capabilities not layers, feature folders, no top-level container (`src`, `app`, `base`, `dev`, `test`, `migration`) as a path when its subfolders belong to other domains, one `schema-migrations` and one `shared-kernel`, sampling, names, `DOMAINS.md` sections.
+**Checked by scripts:** the path rules above, schema, coverage >= 98% (`unassigned_paths` itself is not checked), no overlap, 300k error, 150k and 20k warnings, at least 2 business domains and at least 35% business share above 300k code LOC (warning under 50%), technical-name warning, prompt length, `depends_on`, `confidence`/`cohesion` warning. **Agent judgement (unchecked):** capabilities not layers, feature folders, no top-level container (`src`, `app`, `base`, `dev`, `test`, `migration`) as a path when its subfolders belong to other domains, one `schema-migrations` and one `shared-kernel`, sampling, names, `DOMAINS.md` sections.
 
 ### 5. Write domains.json
 Write `ATXDocumentation/domain-split/domains.json` exactly in this shape, with `depends_on: []` on every domain, `loc: 0` and `languages: {}` (Step 6 fills them):
@@ -128,7 +128,8 @@ Write `ATXDocumentation/domain-split/domains.json` exactly in this shape, with `
       "languages": {"Java": 0},
       "entry_points": ["relative/file/or/class"],
       "depends_on": [],
-      "confidence": "high | medium | low"
+      "confidence": "high | medium | low",
+      "confidence_reason": ""
     }
   ],
   "unassigned_paths": []
@@ -153,7 +154,7 @@ python3 ATXDocumentation/domain-split/scripts/derive_deps.py --inventory ATXDocu
 It rewrites `domains.json` in place (folders map to domains as in the validator): per domain `depends_on` and `dependency_counts` (non-test code; an edge needs at least 10 imports and 10% of the domain's outgoing cross-domain imports) and `cohesion` (share of its imports staying inside it); top-level `dependency_cycles` (ignoring edges from `platform`, `tooling` and `generated` domains) and `boundary_violations` (`platform` -> `business` edges, largest first).
 
 1. **Boundary loop (exit criterion).** If `boundary_violations` is not empty, find the folders behind its top entries (`dir_edges` in `inventory.json`) and move them to the business domain they serve; re-run Step 6 and this step. Stop when the list is empty or after 3 rounds. List what remains, and every remaining cycle, in `DOMAINS.md` under "Boundary violations" with their import counts.
-2. **Confidence.** Set each domain's `confidence` from its `cohesion`: `high` when cohesion >= 0.7 and the domain matches build modules or packages; `medium` for 0.5-0.7 (or >= 0.7 without that match); `low` below 0.5. The validator warns on `high` with cohesion < 0.5 and on `low` with cohesion > 0.8.
+2. **Confidence.** `derive_deps.py` sets `confidence` itself from `cohesion` (and keeps the value in `confidence_suggested`), with thresholds by the domain's main language: Java, Kotlin, Scala, C#, Groovy and PHP link classes without import lines, so cohesion is a lower bound there (`high` >= 0.45, `medium` >= 0.25); other languages use `high` >= 0.70 and `medium` >= 0.50; fewer than 20 resolved imports gives `low`. Do not edit `confidence` by hand. To keep a different value, add a one-line `confidence_reason` to that domain and set `confidence`; the script then leaves it alone. In `DOMAINS.md`, describe `low` as "unverified (little import evidence)" when the domain has fewer than 20 resolved imports.
 3. Re-run the validator (Step 6 command) once more; it must print `RESULT PASS`. If you moved folders, update `loc` and `languages` from its report.
 
 ### 8. Generate prompts and scope files (deterministic)

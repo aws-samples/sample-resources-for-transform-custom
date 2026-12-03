@@ -9,7 +9,7 @@ import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
 from check_platform import require_supported_os, ID_RE  # noqa: E402
 require_supported_os()  # not on Windows: exit 3 with a clear message there
-import argparse, json, os, sys, collections
+import argparse, json, os, re, sys, collections
 
 # Keep CODE_EXT (same text as in inventory.py), SKIP, MAX_FILE and the line count identical to inventory.py
 # (same LOC basis).
@@ -31,6 +31,13 @@ SKIP = {'.git', 'node_modules', 'vendor', 'target', 'build', 'dist', '__pycache_
 MAX_FILE = 2_000_000
 MAX_LOC = 300_000          # business/platform domains above this are an error
 MIN_BUSINESS_LOC = 20_000  # business domains below this should be merged (warning)
+TARGET_MAX_LOC = 150_000   # business domains above this should be split when they have clear sub-areas (warning)
+MIN_SPLIT_LOC = 300_000    # above this much code, fewer than 2 business domains is an error
+MIN_BUSINESS_SHARE = 0.35  # business LOC / (business + platform) LOC below this: error above MIN_SPLIT_LOC
+WARN_BUSINESS_SHARE = 0.5  # ... below this: warning (framework-heavy monoliths such as OFBiz or SuiteCRM sit at 40-50%)
+# business-domain names that usually mean a technical service, not a business capability (warning only)
+TECH_NAME = re.compile(r'(^|[-_ ])(mcp|sdk|grpc|rpc|client|clients|adapter|adapters|gateway|connector|connectors|driver|drivers|'
+                       r'protocol|transport|proxy)([-_ ]|$)', re.I)
 
 
 def walk_tracked(repo, skip):
@@ -190,20 +197,44 @@ for x in doms:
             f"{i}: large ({n} LOC > {MAX_LOC}), split it by sub-package or class family")
     elif x.get('kind') == 'business' and n < MIN_BUSINESS_LOC:
         warns.append(f"{i}: small business domain ({n} LOC < {MIN_BUSINESS_LOC}), merge it into its closest neighbour")
+    elif x.get('kind') == 'business' and n > TARGET_MAX_LOC:
+        # 150k-300k is allowed, but one analysis of a domain this size is long and coarse: split when the
+        # domain has clear sub-areas (sub-packages, addons, modules)
+        warns.append(f"{i}: business domain above target ({n} LOC > {TARGET_MAX_LOC}); split it if it has clear sub-areas")
+    if x.get('kind') == 'business' and TECH_NAME.search(f"{i} {x.get('name', '')}"):
+        warns.append(f"{i}: looks like a technical service (protocol server, SDK, client, adapter, gateway); "
+                     "tag it kind 'platform' unless it is a real business capability")
+# R1: too few business domains for the code size
+biz = [x for x in doms if x.get('kind') == 'business']
+biz_loc = sum(loc[x.get('id')] for x in biz)
+want = max(2, -(-biz_loc // TARGET_MAX_LOC)) if biz_loc else 0  # ceil(biz_loc / 150k), at least 2
+if total > MIN_SPLIT_LOC and len(biz) < 2:
+    errs.append(f"only {len(biz)} business domain(s) for {total} code LOC; split business code into at least 2 "
+                "business capabilities (group each entity's model, service and UI folders across layers)")
+elif biz_loc and len(biz) < want:
+    warns.append(f"{len(biz)} business domains hold {biz_loc} LOC; target at least {want} "
+                 f"(about one per {TARGET_MAX_LOC // 1000}k LOC)")
 kinds = collections.Counter()
 for x in doms:
     kinds[x.get('kind')] += loc[x.get('id')]
-non_bus = kinds['generated'] + kinds['vendored'] + kinds['migration']
-if total and kinds['business'] < 0.5 * (total - non_bus):
-    warns.append(f"business domains hold only {kinds['business']} of {total - non_bus} LOC outside generated/vendored/migration code")
+# N1: business code must not be hidden in platform domains. Compare business with business + platform
+# (generated, vendored, migration and tooling code is never business, so it is left out).
+bp = kinds['business'] + kinds['platform']
+if bp and kinds['business'] < WARN_BUSINESS_SHARE * bp:
+    share = kinds['business'] / bp
+    hard = total > MIN_SPLIT_LOC and share < MIN_BUSINESS_SHARE
+    msg = (f"business domains hold only {kinds['business']} of {bp} business+platform LOC ({share:.0%}; "
+           f"error under {MIN_BUSINESS_SHARE:.0%}, warning under {WARN_BUSINESS_SHARE:.0%}); a domain model, process or "
+           "document engine, or reporting that holds business entities and rules is 'business', even when other domains import it")
+    (errs if hard else warns).append(msg)
 for x in doms:  # cohesion (written by derive_deps.py) vs confidence
     c, n = x.get('cohesion'), x.get('imports_total', 0)
     if not isinstance(c, (int, float)) or isinstance(c, bool) or not isinstance(n, int) or n < MIN_COHESION_IMPORTS:
         continue
-    if x.get('confidence') == 'high' and c < 0.5:
-        warns.append(f"{x.get('id')}: confidence high but cohesion {c:.2f} < 0.5 ({n} imports); lower confidence or regroup")
-    elif x.get('confidence') == 'low' and c > 0.8:
-        warns.append(f"{x.get('id')}: confidence low but cohesion {c:.2f} > 0.8 ({n} imports); consider raising confidence")
+    s = x.get('confidence_suggested')
+    if s in CONFIDENCE and x.get('confidence') != s and not str(x.get('confidence_reason') or '').strip():
+        warns.append(f"{x.get('id')}: confidence {x.get('confidence')} but derive_deps.py suggests {s} "
+                     f"(cohesion {c:.2f}, {n} imports) and no confidence_reason is given")
 graph = {x.get('id'): ([d for d in x.get('depends_on', []) if d in ids] if x.get('kind') not in NO_CYCLE_SOURCE else [])
          for x in doms if isinstance(x.get('depends_on', []), list)}
 index, low, onstk, stk, sccs, counter = {}, {}, set(), [], [], [0]
